@@ -158,32 +158,36 @@ end
 -- built from 2 px slices (8+ rectangles and a Lua loop per stroke, ~290
 -- rectangles and ~5k instructions for the Idle screen at 800x480, half its
 -- paint). Now three overlapping bands, each shorter the thicker it is: the
--- same taper in three steps, three rectangles per stroke.
-local function hseg(x0, x1, yc, k)
-  local len, b2, b1 = x1 - x0, math.floor(k * 2 / 3), math.floor(k / 3)
-  if len - 2 * k > 0 then lcd.drawFilledRectangle(x0 + k, yc - k, len - 2 * k, 2 * k + 2) end
-  if len - 2 * b2 > 0 then lcd.drawFilledRectangle(x0 + b2, yc - b2, len - 2 * b2, 2 * b2 + 2) end
-  if len - 2 * b1 > 0 then lcd.drawFilledRectangle(x0 + b1, yc - b1, len - 2 * b1, 2 * b1 + 2) end
+-- same taper in three steps, three rectangles per stroke. The rectangles of
+-- a whole string are worked out once and kept (segRects), so a repaint of
+-- the same number is one tight loop of drawFilledRectangle calls.
+local function band(out, x, y, w, h)
+  if w > 0 and h > 0 then local n = #out; out[n + 1], out[n + 2], out[n + 3], out[n + 4] = x, y, w, h end
 end
-local function vseg(xc, y0, y1, k)
+local function hseg(out, x0, x1, yc, k)
+  local len, b2, b1 = x1 - x0, math.floor(k * 2 / 3), math.floor(k / 3)
+  band(out, x0 + k, yc - k, len - 2 * k, 2 * k + 2)
+  band(out, x0 + b2, yc - b2, len - 2 * b2, 2 * b2 + 2)
+  band(out, x0 + b1, yc - b1, len - 2 * b1, 2 * b1 + 2)
+end
+local function vseg(out, xc, y0, y1, k)
   local len, b2, b1 = y1 - y0, math.floor(k * 2 / 3), math.floor(k / 3)
-  if len - 2 * k > 0 then lcd.drawFilledRectangle(xc - k, y0 + k, 2 * k + 2, len - 2 * k) end
-  if len - 2 * b2 > 0 then lcd.drawFilledRectangle(xc - b2, y0 + b2, 2 * b2 + 2, len - 2 * b2) end
-  if len - 2 * b1 > 0 then lcd.drawFilledRectangle(xc - b1, y0 + b1, 2 * b1 + 2, len - 2 * b1) end
+  band(out, xc - k, y0 + k, 2 * k + 2, len - 2 * k)
+  band(out, xc - b2, y0 + b2, 2 * b2 + 2, len - 2 * b2)
+  band(out, xc - b1, y0 + b1, 2 * b1 + 2, len - 2 * b1)
 end
 
-function draw.segText(x, y, text, h, color)
+local function segRects(x, y, text, h)
+  local out = {}
   local t, dw, gap = draw.segMetrics(h)
   local k = math.floor(t / 2)
-  lcd.color(color)
-  x = math.floor(x); y = math.floor(y)
   local yT, yM, yB = y + k, y + math.floor(h / 2), y + h - k - 1
   for i = 1, #text do
     local ch = text:sub(i, i)
     if ch == ":" then
       local cx = x + k
-      vseg(cx, y + math.floor(h * 0.30) - k, y + math.floor(h * 0.30) + k, k)
-      vseg(cx, y + math.floor(h * 0.70) - k, y + math.floor(h * 0.70) + k, k)
+      vseg(out, cx, y + math.floor(h * 0.30) - k, y + math.floor(h * 0.30) + k, k)
+      vseg(out, cx, y + math.floor(h * 0.70) - k, y + math.floor(h * 0.70) + k, k)
       x = x + t + gap
     elseif ch == " " then
       x = x + math.floor(dw / 2) + gap
@@ -192,17 +196,34 @@ function draw.segText(x, y, text, h, color)
       local xL, xR = x + k, x + dw - k - 1
       for j = 1, #segs do
         local sg = segs:sub(j, j)
-        if sg == "a" then hseg(xL + 1, xR - 1, yT, k)
-        elseif sg == "g" then hseg(xL + 1, xR - 1, yM, k)
-        elseif sg == "d" then hseg(xL + 1, xR - 1, yB, k)
-        elseif sg == "f" then vseg(xL, yT + 1, yM - 1, k)
-        elseif sg == "b" then vseg(xR, yT + 1, yM - 1, k)
-        elseif sg == "e" then vseg(xL, yM + 1, yB - 1, k)
-        elseif sg == "c" then vseg(xR, yM + 1, yB - 1, k) end
+        if sg == "a" then hseg(out, xL + 1, xR - 1, yT, k)
+        elseif sg == "g" then hseg(out, xL + 1, xR - 1, yM, k)
+        elseif sg == "d" then hseg(out, xL + 1, xR - 1, yB, k)
+        elseif sg == "f" then vseg(out, xL, yT + 1, yM - 1, k)
+        elseif sg == "b" then vseg(out, xR, yT + 1, yM - 1, k)
+        elseif sg == "e" then vseg(out, xL, yM + 1, yB - 1, k)
+        elseif sg == "c" then vseg(out, xR, yM + 1, yB - 1, k) end
       end
       x = x + dw + gap
     end
   end
+  return out
+end
+
+-- a few strings at most are on screen; the cache is simply emptied when full
+local segCache, segCount = {}, 0
+function draw.segText(x, y, text, h, color)
+  x = math.floor(x); y = math.floor(y)
+  local key = text .. "|" .. x .. "|" .. y .. "|" .. h
+  local r = segCache[key]
+  if not r then
+    if segCount >= 8 then segCache, segCount = {}, 0 end
+    r = segRects(x, y, text, h)
+    segCache[key], segCount = r, segCount + 1
+  end
+  lcd.color(color)
+  local fill = lcd.drawFilledRectangle
+  for i = 1, #r, 4 do fill(r[i], r[i + 1], r[i + 2], r[i + 3]) end
 end
 
 -- ---------------------------------------------------------------- key row

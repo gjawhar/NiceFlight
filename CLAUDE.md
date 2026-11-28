@@ -161,6 +161,8 @@ history and missed the first launch). Anything that reloads directly during
 the boot load (erase, seed, purge, units) cancels it and reloads both files.
 
 Paint: seven-segment strokes are three overlapping bands (was 2 px slices,
-~290 rectangles on Idle at 800x480) and bigLayout caches the digit height
-per canvas size. Idle 800x480: ~9k -> ~3k app instructions. The harness
+~290 rectangles on Idle at 800x480; the ends now read rounded rather than
+sharply pointed), each string's rectangles are cached (`segRects`), and
+bigLayout caches the digit height per canvas size. Idle 800x480: 9.0k ->
+3.4k app instructions. The harness
 measures create with a 1000-flight log (< 3k) and every load wakeup (< 12k).

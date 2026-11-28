@@ -166,23 +166,35 @@ function screen.new(opts)
   -- in draw.segText digits sized to whatever height is left over, because no
   -- Ethos font is big enough to read while flying; row two uses the largest
   -- real font. Returns the y below row two and the left margin.
+  -- The digit height only changes with the canvas, so it is worked out once
+  -- per size (the shrink-to-fit loop cost ~1.3k instructions every frame).
+  local LC = {}
   local function bigLayout(w, h, m, p, top, cells, reserve)
     local bigH = fontH("hero")                                -- largest real font, row two
     local x1, x2 = m.pad * 3, math.floor(w * 0.515)
-    local minGap = 4
-    local heroH = h - top - (m.th * 2 + bigH + reserve + minGap * 4)
-    local cap = math.floor(h * 0.30)
-    if heroH > cap then heroH = cap end
-    -- never wider than its column: "16:04" on the left, "1340 ft" on the right
-    draw.font("mid")
-    local unitW = lcd.getTextSize(cells[2][3] or "") + 8
-    while heroH > bigH and (draw.segWidth("88:88", heroH) > x2 - x1 - 10
-          or draw.segWidth("8888", heroH) + unitW > w - x2 - m.pad * 2) do
-      heroH = heroH - 2
+    local unit = cells[2][3] or ""
+    local heroH, gap
+    if LC.w == w and LC.h == h and LC.top == top and LC.reserve == reserve and LC.th == m.th
+       and LC.pad == m.pad and LC.bigH == bigH and LC.unit == unit then
+      heroH, gap = LC.heroH, LC.gap
+    else
+      local minGap = 4
+      heroH = h - top - (m.th * 2 + bigH + reserve + minGap * 4)
+      local cap = math.floor(h * 0.30)
+      if heroH > cap then heroH = cap end
+      -- never wider than its column: "16:04" on the left, "1340 ft" on the right
+      draw.font("mid")
+      local unitW = lcd.getTextSize(unit) + 8
+      while heroH > bigH and (draw.segWidth("88:88", heroH) > x2 - x1 - 10
+            or draw.segWidth("8888", heroH) + unitW > w - x2 - m.pad * 2) do
+        heroH = heroH - 2
+      end
+      if heroH < bigH then heroH = bigH end
+      gap = math.floor((h - top - (m.th * 2 + heroH + bigH + reserve)) / 4)
+      if gap < 2 then gap = 2 end
+      LC = { w = w, h = h, top = top, reserve = reserve, th = m.th, pad = m.pad, bigH = bigH, unit = unit,
+             heroH = heroH, gap = gap }
     end
-    if heroH < bigH then heroH = bigH end
-    local gap = math.floor((h - top - (m.th * 2 + heroH + bigH + reserve)) / 4)
-    if gap < 2 then gap = 2 end
 
     local y = top + gap
     draw.label(x1, y, cells[1][1], p, cells[1].color); draw.label(x2, y, cells[2][1], p)

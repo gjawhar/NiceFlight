@@ -146,3 +146,21 @@ widgetWakeup calls draw.graphPrepare and invalidates); draw.font caches
 the resolved font; paint errors are logged to diag.csv as "painterr". harness/test.lua counts instructions
 per screen with debug.sethook (limits are harness counts, which include the
 Lua lcd mocks); measure any new screen the same way before it ships.
+
+## create() is capped too: the log loads in wakeup (1.1.4, 2026-11-28)
+
+An X20 Pro on Ethos 26.2.0 logged "Max instructions count reached" and the
+widget came up as "Nice Flight! needs a full screen", which main.lua paints
+only when create never returned an app. core.init (run from create) read all
+of diag.csv just to count it and parsed every flight: 20k instructions at 21
+flights, 145k at 500. Now core.init only starts the load (`S.load`) and
+`bootLoadStep()` in wakeup runs it LOAD_SLICE (30) lines at a time, under 10k
+per wakeup at 1000 flights; row counts use one `gsub` (`countLines`). Flight
+detection keeps running during the load (skipping it lost the flight-mode
+history and missed the first launch). Anything that reloads directly during
+the boot load (erase, seed, purge, units) cancels it and reloads both files.
+
+Paint: seven-segment strokes are three overlapping bands (was 2 px slices,
+~290 rectangles on Idle at 800x480) and bigLayout caches the digit height
+per canvas size. Idle 800x480: ~9k -> ~3k app instructions. The harness
+measures create with a 1000-flight log (< 3k) and every load wakeup (< 12k).

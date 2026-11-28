@@ -69,7 +69,8 @@ local screen = assert(loadfile("screen.lua"))(core, draw, config)
 local app = screen.new({ needsFocus = true })
 
 local realTime, tOff = os.time, 0
-os.time = function() return realTime() + tOff end
+local tBase = realTime({ year = 2026, month = 9, day = 20, hour = 6 })   -- fixed, so a run near midnight renders the same
+os.time = function(t) if t then return realTime(t) end return tBase + tOff end
 local function sec(n) for _ = 1, (n or 1) do tOff = tOff + 1; core.wakeup() end end
 
 local function shot(name)
@@ -81,7 +82,7 @@ local function shot(name)
   f:write(table.concat(ops, "\n")); f:write("\n</svg>\n"); f:close()
 end
 
-core.init(); core.wakeup()
+core.init(); repeat core.wakeup() until not core.loading()   -- the log loads in wakeup slices
 shot("1_idle_empty")
 
 local function fly(way, stopAt)

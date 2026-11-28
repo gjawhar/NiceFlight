@@ -108,7 +108,10 @@ local app = screen.new({ needsFocus = true })
 -- ---------------------------------------------------------------- clock + helpers
 
 local realTime, tOff = os.time, 0
-os.time = function() return realTime() + tOff end
+-- A fixed early-morning start, not the wall clock: run near midnight, the
+-- simulated flights crossed into the next day and today's tallies split.
+local tBase = realTime({ year = 2026, month = 9, day = 20, hour = 6 })
+os.time = function(t) if t then return realTime(t) end return tBase + tOff end
 
 local function paint() drawn = {}; app.paint(CW, CH) end
 local function tick() core.wakeup(); paint() end
@@ -142,6 +145,13 @@ local function fly(way, brake, hook)
   if brake ~= false then SIM.fm = 4; sec(4); SIM.fm = 0; tick() end
 end
 local function rows(base) return core.readRows(base) end
+-- core.init only STARTS the log load; wakeup finishes it a slice at a time
+local function boot()
+  core.init()
+  local n = 0
+  repeat tick(); n = n + 1 until not core.loading() or n > 500
+  return n
+end
 local function lastFlightRow() local r = rows("flights"); return r[#r] or {} end
 local function badgeRow(fam, kind, val)
   for _, r in ipairs(rows("badges")) do
@@ -173,7 +183,10 @@ end
 print("\n-- boot")
 core.init()
 check(core.S.ready, "core.init ready")
+check(core.loading(), "core.init leaves the log load to wakeup")
 tick()
+check(sawText("loading flight log"), "idle says the log is loading while it loads")
+repeat tick() until not core.loading()
 check(core.state() == "idle", "starts idle")
 check(sawText("HISTORY") and sawText("BADGES") and sawText("CFG"), "idle key row")
 check(sawText("RX 3.74V"), "RX voltage shown")
@@ -362,7 +375,7 @@ print("\n-- power cycle")
 local niceBefore, throwsBefore = core.today().nice, core.today().throws
 core.S.ready = false
 core.S.altSrc, core.S.fmSrc = nil, nil
-core.init(); tick()
+boot()
 check(#core.history() == 5, "history survives a restart")
 check(core.today().nice == niceBefore and core.today().throws == throwsBefore, "today's tallies survive a restart")
 check(core.recordHeight() == 660, "record survives a restart")
@@ -372,7 +385,7 @@ print("\n-- power cycle mid-flight drops the flight")
 local nRows = #rows("flights")
 SIM.fm = 2; SIM.alt = 0; sec(1); SIM.fm = 3; tick()
 for t2 = 1, 20 do SIM.alt = t2 * 20; if t2 == 2 then SIM.fm = 0 end; sec(1) end
-core.S.ready = false; core.S.F = nil; core.init(); tick()
+core.S.ready = false; core.S.F = nil; boot()
 check(#rows("flights") == nRows and core.state() == "idle", "nothing written for the interrupted flight")
 
 -- ---------------------------------------------------------------- telemetry loss, alerts off, model switch
@@ -636,9 +649,58 @@ do
   app.V.statsView = "badges"; cost("stats badges", 15000, function() paint() end)
   app.V.screen = "badges"; cost("badges", 30000, function() paint() end)
   app.V.screen = "history"; cost("history", 15000, function() paint() end)
-  app.V.screen = "auto"; cost("idle", 25000, function() paint() end)
+  app.V.screen = "auto"; cost("idle", 12000, function() paint() end)
+  CW, CH = 800, 480; paint()
+  cost("idle at 800x480 (big digits, layout cached)", 12000, function() paint() end)
+  CW, CH = 640, 360
   cost("wakeup, idle", 3000, function() core.wakeup() end)
   core.erase(); core.dismissRecap()
+end
+
+-- Ethos caps create too: core.init must not parse the log (an X20 Pro on
+-- 26.2.0 died in create with ~20 flights and a full diag.csv, 2026-11-28).
+print("\n-- boot cost with a big log: create stays small, wakeup loads it in slices")
+do
+  local N = 1000
+  local f = io.open("Files/flights.csv", "w")
+  local now = os.time()
+  for i = 1, N do
+    f:write(table.concat({ now - (N - i) * 600, "Bull Nose", "ft", 98, 140 + i % 300, 120 + i % 400, 60, 2, 140,
+      (i % 10 == 0) and "1" or "0", "0:0|12:98|60:140|120:90|200:260|505:0", "", "" }, ",") .. "\n")
+  end
+  f:close()
+  local b = io.open("Files/badges.csv", "w")
+  for i = 1, 100 do b:write(table.concat({ "ft", "rech", "rec", 410 + i, 410 + i, now - i * 6000, "Bull Nose", "", "" }, ",") .. "\n") end
+  b:close()
+  local d = io.open("Files/diag.csv", "w")
+  for _ = 1, 340 do d:write(now .. ",Bull Nose,boot,v1 alt=ok fm=ok rx=ok\n") end
+  d:close()
+  core.S.ready = false; core.S.diagCount = nil
+  local n = 0
+  debug.sethook(function() n = n + 1 end, "", 1); core.init(); debug.sethook()
+  check(n < 3000, "create (core.init) with 1000 flights, 100 badges, 340 diag rows under 3k (" .. n .. ")")
+  check(core.S.diagCount == 340, "diag rows counted without parsing them (" .. tostring(core.S.diagCount) .. ")")
+  local worst, steps = 0, 0
+  while core.loading() and steps < 500 do
+    local w = 0
+    debug.sethook(function() w = w + 1 end, "", 1); core.wakeup(); debug.sethook()
+    if w > worst then worst = w end
+    steps = steps + 1
+  end
+  check(not core.loading(), "boot load finished in " .. steps .. " wakeups")
+  check(worst < 12000, "no single load wakeup over 12k (" .. worst .. ")")
+  local loaded = { #core.history(), core.today().throws, core.stats().planes[1].throws, core.recordHeight() }
+  check(loaded[1] == 100, "nice flights in history (" .. loaded[1] .. ")")
+  check(loaded[3] == N, "stats see every flight (" .. tostring(loaded[3]) .. ")")
+  check(loaded[4] == 510, "record from badges.csv (" .. tostring(loaded[4]) .. ")")
+  -- the flight mode is tracked while the log loads: a launch right after it is caught
+  core.S.ready = false; core.S.prevFM = nil; core.init()
+  SIM.fm = 0
+  while core.loading() do core.wakeup() end
+  local before = #rows("flights")
+  fly({ { 0, 0 }, { 4, 100 }, { 30, 120 }, { 40, 10 }, { 44, 4 } })
+  check(#rows("flights") == before + 1, "first launch after the boot load is logged")
+  core.dismissRecap()
 end
 
 print("\n-- in-flight nice-flight alert: its own sound, once, distinct from a badge")

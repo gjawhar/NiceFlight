@@ -154,22 +154,22 @@ function draw.segWidth(text, h)
   return math.max(0, w - gap)
 end
 
--- Segments have pointed (mitred) ends like a real LCD, built from 2 px
--- slices, so the digits read as shaped strokes rather than stacked blocks.
-local STEP = 2
+-- Segments have pointed (mitred) ends like a real LCD. They used to be
+-- built from 2 px slices (8+ rectangles and a Lua loop per stroke, ~290
+-- rectangles and ~5k instructions for the Idle screen at 800x480, half its
+-- paint). Now three overlapping bands, each shorter the thicker it is: the
+-- same taper in three steps, three rectangles per stroke.
 local function hseg(x0, x1, yc, k)
-  for r = -k, k, STEP do
-    local inset = math.abs(r)
-    local len = (x1 - x0) - 2 * inset
-    if len > 0 then lcd.drawFilledRectangle(x0 + inset, yc + r, len, STEP) end
-  end
+  local len, b2, b1 = x1 - x0, math.floor(k * 2 / 3), math.floor(k / 3)
+  if len - 2 * k > 0 then lcd.drawFilledRectangle(x0 + k, yc - k, len - 2 * k, 2 * k + 2) end
+  if len - 2 * b2 > 0 then lcd.drawFilledRectangle(x0 + b2, yc - b2, len - 2 * b2, 2 * b2 + 2) end
+  if len - 2 * b1 > 0 then lcd.drawFilledRectangle(x0 + b1, yc - b1, len - 2 * b1, 2 * b1 + 2) end
 end
 local function vseg(xc, y0, y1, k)
-  for r = -k, k, STEP do
-    local inset = math.abs(r)
-    local len = (y1 - y0) - 2 * inset
-    if len > 0 then lcd.drawFilledRectangle(xc + r, y0 + inset, STEP, len) end
-  end
+  local len, b2, b1 = y1 - y0, math.floor(k * 2 / 3), math.floor(k / 3)
+  if len - 2 * k > 0 then lcd.drawFilledRectangle(xc - k, y0 + k, 2 * k + 2, len - 2 * k) end
+  if len - 2 * b2 > 0 then lcd.drawFilledRectangle(xc - b2, y0 + b2, 2 * b2 + 2, len - 2 * b2) end
+  if len - 2 * b1 > 0 then lcd.drawFilledRectangle(xc - b1, y0 + b1, 2 * b1 + 2, len - 2 * b1) end
 end
 
 function draw.segText(x, y, text, h, color)

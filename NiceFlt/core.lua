@@ -9,7 +9,8 @@
 -- is CPU time (useless); pcall every Ethos call that can be missing.
 
 local core = {}
-core.VERSION = "1.1.4"
+core.VERSION = "1.1.5"
+core.APP = "niceflt"          -- main.lua checks it: never run a sibling app's core.lua
 
 local FT_PER_M = 3.28084
 
@@ -163,59 +164,98 @@ local function splitLine(line)
   return out
 end
 
-local function readAll(f)
-  local chunks = {}
-  while true do
-    local chunk = f:read(2048)
-    if not chunk or chunk == "" then break end
-    chunks[#chunks + 1] = chunk
-    if #chunk < 2048 then break end
-  end
-  return table.concat(chunks)
-end
-
--- The whole file as one string ("" when missing or unreadable).
-local function readText(base)
+-- A file's data lines, one per call, streamed: never the whole file in RAM,
+-- only the 2 KB chunk being split. Comment ("#") and empty lines are skipped.
+-- Only numeric reads work on Ethos (BEST_PRACTICES 1), so each 2 KB chunk is
+-- cut into its complete lines in one gmatch pass (a short chunk is the end of
+-- the file) and the unfinished tail waits for the next chunk. The handle
+-- closes at the end, on a read error (the third return value then says so,
+-- and the unfinished tail is dropped, never returned as a line), or when the
+-- caller calls the second return value (a load abandoned half way). Lua RAM
+-- was the limit on an X20 Pro (2026-12-01): the whole-file reads held the
+-- text twice, plus every line.
+local CHUNK = 2048
+local function openLines(base)
   local p = path(base)
-  if not p then return "" end
-  local f = io.open(p, "r")
-  if not f then return "" end
-  local ok, content = pcall(readAll, f)
-  pcall(function() f:close() end)
-  if not ok then core.setStatus("read error (" .. base .. ")") return "" end
-  return content or ""
-end
-
--- Data lines of a file's text, one per call, comments skipped. The iterator
--- can be kept and resumed in a later wakeup (the boot load does that).
-local function lineIter(content)
-  local it = content:gmatch("[^\r\n]+")
-  return function()
+  local f = p and io.open(p, "r")
+  if not f then return function() return nil end, function() end, function() return false end end
+  local queue, qi, qn = {}, 1, 0
+  local rest, eof, failed = "", false, false
+  local function close()
+    if f then pcall(function() f:close() end) f = nil end
+    eof = true
+  end
+  local byte = string.byte
+  local function keep(l)                            -- data line? (CR stripped)
+    if byte(l, -1) == 13 then l = string.sub(l, 1, -2) end
+    if l ~= "" and byte(l, 1) ~= 35 then qn = qn + 1; queue[qn] = l end   -- 35 = "#"
+  end
+  local function nextLine()
     while true do
-      local line = it()
-      if not line or string.sub(line, 1, 1) ~= "#" then return line end
+      if qi <= qn then
+        qi = qi + 1
+        return queue[qi - 1]
+      elseif eof then
+        if rest == "" then return nil end
+        qi, qn = 1, 0
+        keep(rest)                                  -- the last line, without a newline
+        rest = ""
+      else
+        local ok, chunk = pcall(function() return f:read(CHUNK) end)
+        if not ok then
+          core.setStatus("read error (" .. base .. ")")
+          failed, chunk, rest = true, nil, ""
+        end
+        if not chunk or chunk == "" or #chunk < CHUNK then close() end
+        if chunk and chunk ~= "" then
+          local data, last = rest .. chunk, nil
+          qi, qn = 1, 0
+          for l, e in string.gmatch(data, "([^\r\n]*)\r?\n()") do
+            if l ~= "" and byte(l, 1) ~= 35 then qn = qn + 1; queue[qn] = l end   -- 35 = "#"
+            last = e
+          end
+          rest = last and string.sub(data, last) or data
+        end
+      end
     end
   end
+  return nextLine, close, function() return failed end
 end
 
+-- Every data line. A read that fails part way returns none, as the
+-- whole-file read did, so no caller rewrites a file from half of it.
 local function readLines(base)
   local out = {}
-  for line in lineIter(readText(base)) do out[#out + 1] = line end
+  local nextLine, _, failed = openLines(base)
+  for line in nextLine do out[#out + 1] = line end
+  if failed() then return {} end
   return out
 end
 
 local function readRows(base)
-  local rows = {}
-  for line in lineIter(readText(base)) do rows[#rows + 1] = splitLine(line) end
+  local rows = readLines(base)
+  for i = 1, #rows do rows[i] = splitLine(rows[i]) end
   return rows
 end
 core.readRows = readRows
 
--- Row count without parsing a single row: one gsub, a handful of VM
--- instructions however long the file is (parsing diag.csv just to count it
--- cost ~15k instructions at boot, 2026-11-28).
+-- Row count, 2 KB at a time (the whole file used to be read into one
+-- string just to count it).
 local function countLines(base)
-  local _, n = string.gsub(readText(base), "\n", "")
+  local p = path(base)
+  local f = p and io.open(p, "r")
+  if not f then return 0 end
+  local n = 0
+  pcall(function()
+    while true do
+      local chunk = f:read(2048)
+      if not chunk or chunk == "" then break end
+      local _, k = string.gsub(chunk, "\n", "")
+      n = n + k
+      if #chunk < 2048 then break end
+    end
+  end)
+  pcall(function() f:close() end)
   return n
 end
 
@@ -261,6 +301,7 @@ local function diag(code, detail)
     S.diagCount = (S.diagCount or 0) + 1
     if S.diagCount > DIAG_CAP + 50 then
       local rows = readLines("diag")
+      if #rows == 0 then return ok end                -- a failed read: never rewrite it from nothing
       local kept = {}
       for i = math.max(1, #rows - DIAG_CAP + 1), #rows do kept[#kept + 1] = rows[i] end
       if rewrite("diag", kept) then S.diagCount = #kept end
@@ -603,7 +644,7 @@ end
 local function loadBadgesNow()
   local B = newBadgeState()
   local sys = S.cfg.units
-  for line in lineIter(readText("badges")) do badgeLine(B, sys, line) end
+  for line in openLines("badges") do badgeLine(B, sys, line) end
   S.B = B
 end
 
@@ -916,9 +957,10 @@ local function flightFromRow(r)
            nice = r[10] == "1", points = r[11] or "", badges = r[12] or "", seed = r[13] == "1" }
 end
 
--- Stats accumulators (see core.stats): per-plane sums, plus every flight's
--- model / launch / max so thermal hits can be recounted when the climb
--- size changes without touching the file.
+-- Stats accumulators (see core.stats): per-plane sums only. They used to
+-- keep every flight's model / launch / max too (three slots a flight, ~250 KB
+-- at the 5000-flight cap) so a climb-size change could recount thermals in
+-- paint; a change now reloads the log in wakeup instead (core.stats).
 local function accBucket(model, A)
   local b = A.planes[model]
   if not b then
@@ -935,9 +977,6 @@ local function accFlight(f, A)
   b.throws = b.throws + 1
   if f.nice then b.nice = b.nice + 1 end
   b.launchSum, b.durSum = b.launchSum + launch, b.durSum + f.dur
-  local n = #A.model + 1
-  A.model[n], A.launch[n], A.max[n] = f.model, launch, max
-  if A.climb == nil then A.climb = (S.cfg and S.cfg.climb) or L().climb end
   if isThermal(launch, max) then b.thermals = b.thermals + 1; b.topSum = b.topSum + max end
 end
 
@@ -947,21 +986,30 @@ end
 -- flightLine for every line, then finishFlights swaps the result in.
 local function newFlightLoad()
   local now = os.time()
-  return { acc = { planes = {}, order = {}, model = {}, launch = {}, max = {}, climb = nil },
+  return { acc = { planes = {}, order = {}, climb = (S.cfg and S.cfg.climb) or L().climb },
            today = { key = dayKey(now), throws = 0, nice = 0, bestAlt = nil, bestDur = nil,
                      launchSum = 0, durSum = 0, thermals = 0 },
            -- only a flight from the last ~25 h can be today's: skips os.date
            -- for every older row
            cutoff = now - 90000,
-           nice = {}, latest = nil }
+           nice = {}, latest = nil, lines = 0 }
 end
 
 local function flightLine(st, line)
+  st.lines = st.lines + 1
   local f = flightFromRow(splitLine(line))
   if not f.seed and f.ts > st.cutoff and dayKey(f.ts) == st.today.key then
     tallyToday(st.today, f.launch, f.max, f.dur, f.nice)
   end
-  if f.nice then st.nice[#st.nice + 1] = f end
+  if f.nice then
+    st.nice[#st.nice + 1] = f
+    -- only the newest HISTORY_CAP are kept: trim as it grows, not at the end
+    -- (a season of nice flights was a table each until the load finished)
+    if #st.nice >= 2 * HISTORY_CAP then
+      table.sort(st.nice, function(a, b) return a.ts > b.ts end)
+      for i = #st.nice, HISTORY_CAP + 1, -1 do st.nice[i] = nil end
+    end
+  end
   if not f.seed and (not st.latest or f.ts >= st.latest.ts) then st.latest = f end
   accFlight(f, st.acc)
 end
@@ -973,26 +1021,25 @@ local function finishFlights(st)
   local hist = {}
   for i = 1, math.min(#st.nice, HISTORY_CAP) do hist[i] = st.nice[i] end
   S.history, S.today, S.last, S.acc = hist, st.today, st.latest, st.acc
+  if st.lines > FLIGHT_CAP + 500 then S.trimFlights = true end
   S.dataRev = (S.dataRev or 0) + 1                 -- Stats recomputes on its next open
 end
 
--- flights.csv as a line iterator, trimmed to FLIGHT_CAP first when it has
--- grown 500 past it (rare, and then done in one go).
+-- flights.csv as a streamed line iterator, and its close function.
 local function flightSource()
-  local text = readText("flights")
-  local _, n = string.gsub(text, "\n", "")
-  if n > FLIGHT_CAP + 500 then
-    local lines = {}
-    for line in lineIter(text) do lines[#lines + 1] = line end
-    if #lines > FLIGHT_CAP + 500 then
-      local kept = {}
-      for i = #lines - FLIGHT_CAP + 1, #lines do kept[#kept + 1] = lines[i] end
-      if rewrite("flights", kept) then lines = kept end
-    end
-    local i = 0
-    return function() i = i + 1; return lines[i] end
-  end
-  return lineIter(text)
+  return openLines("flights")
+end
+
+-- Past FLIGHT_CAP + 500 flights the file is cut back to its newest
+-- FLIGHT_CAP, in wakeup after the load that counted them (rare: once per
+-- 500 flights). It used to be counted by reading the whole file first.
+local function trimFlightsFile()
+  local lines = readLines("flights")
+  if #lines <= FLIGHT_CAP + 500 then return end
+  local kept = {}
+  for i = #lines - FLIGHT_CAP + 1, #lines do kept[#kept + 1] = lines[i] end
+  lines = nil
+  if rewrite("flights", kept) then S.reloadFlights = true end
 end
 
 local function loadFlightsNow()
@@ -1011,26 +1058,50 @@ end
 -- Until it finishes the screens show empty data; flight detection runs.
 local LOAD_SLICE = 30
 
+-- Lua RAM in use once the log is in, one diag row per power-up: Ethos
+-- killed Lua for "too much RAM" on an X20 Pro (2026-12-01) and nothing
+-- recorded how close each app ran. Shared by every script, so the figure
+-- includes the other widgets.
+local function memRow()
+  if S.memLogged then return end
+  S.memLogged = true
+  local ok, kb = pcall(collectgarbage, "count")
+  if ok and type(kb) == "number" then
+    local n = 0
+    for _, b in ipairs(S.acc.order) do n = n + b.throws end
+    diag("mem", string.format("lua=%dK flights=%d", math.floor(kb), n))
+  end
+end
+
 local function bootLoadStep()
   local ld = S.load
   if not ld then return end
   if not ld.next then                                -- open a file: this wakeup's slice
     if ld.stage == "badges" then
-      ld.next, ld.B, ld.sys = lineIter(readText("badges")), newBadgeState(), S.cfg.units
+      ld.next, ld.close, ld.failed = openLines("badges")
+      ld.B, ld.sys = newBadgeState(), S.cfg.units
     else
-      ld.next, ld.st = flightSource(), newFlightLoad()
+      ld.next, ld.close, ld.failed = flightSource()
+      ld.st = newFlightLoad()
     end
     return
   end
   for _ = 1, LOAD_SLICE do
     local line = ld.next()
     if not line then
+      -- a file that failed part way loads as nothing, as the whole-file
+      -- read did, never as half a log
+      if ld.failed and ld.failed() then
+        if ld.stage == "badges" then ld.B = newBadgeState() else ld.st = newFlightLoad() end
+        diag("io_error", "load " .. ld.stage)
+      end
       if ld.stage == "badges" then
         S.B = ld.B
         ld.stage, ld.next = "flights", nil
       else
         finishFlights(ld.st)
         S.load = nil
+        memRow()
       end
       return
     end
@@ -1043,8 +1114,13 @@ function core.loading() return S.load ~= nil end
 -- Anything that reloads directly (erase, seed, purge, units, model switch)
 -- first drops a boot load still in progress and reloads both files at once,
 -- so a half-finished load can never overwrite newer data.
+local function closeLoad()
+  if S.load and S.load.close then S.load.close() end
+end
+
 local function cancelBootLoad()
   if not S.load then return false end
+  closeLoad()
   S.load = nil
   loadBadgesNow(); loadFlightsNow()
   return true
@@ -1149,6 +1225,10 @@ local function closeFlight(reason, endT)
     end
   end
 
+  -- A load in progress (boot, climb change, trim) starts over: its reader
+  -- must not stay open on a file being appended, and the result it would
+  -- swap in has not seen this flight.
+  if S.load then closeLoad(); S.load = { stage = "badges" } end
   local now = os.time()
   local flight = { ts = now, model = S.model, sys = S.cfg.units, launch = F.launchPeak, max = F.maxAlt,
                    dur = dur, above = F.above, climbs = #gains, best = best, nice = nice,
@@ -1400,17 +1480,9 @@ function core.stats()
   local key = tostring(S.dataRev or 0) .. "/" .. tostring(S.cfg.units) .. "/" .. tostring(climb)
   if S.statsCache and S.statsCache.key == key then return S.statsCache end
   local A = S.acc
-  if A.climb ~= climb then
-    -- the climb size moved: recount thermal hits from the kept pairs
-    for _, b in ipairs(A.order) do b.thermals, b.topSum = 0, 0 end
-    for i = 1, #A.model do
-      if isThermal(A.launch[i], A.max[i]) then
-        local b = A.planes[A.model[i]]
-        b.thermals, b.topSum = b.thermals + 1, b.topSum + A.max[i]
-      end
-    end
-    A.climb = climb
-  end
+  -- The climb size moved: thermal hits are recounted by reloading the log
+  -- in wakeup (this runs in paint). Until it lands, the old counts show.
+  if A.climb ~= climb then S.reloadFlights = true end
   local all = { model = "All planes", throws = 0, nice = 0, launchSum = 0, durSum = 0, thermals = 0, topSum = 0 }
   local order = {}
   for i, b in ipairs(A.order) do
@@ -1653,7 +1725,8 @@ function core.init()
   resolveSources()
   -- empty data until the boot load (wakeup) fills it, never nil
   S.B, S.history, S.today, S.last = newBadgeState(), {}, nil, nil
-  S.acc = { planes = {}, order = {}, model = {}, launch = {}, max = {}, climb = nil }
+  S.acc = { planes = {}, order = {}, climb = (S.cfg and S.cfg.climb) or L().climb }
+  closeLoad()                                      -- an init again mid-load drops that file
   S.load = { stage = "badges" }
   S.ready = true
   S.bootRowAt = os.time() + 1
@@ -1680,7 +1753,7 @@ function core.wakeup()
     S.altSrc, S.fmSrc, S.rxBattSrc, S.rxLowSrc = nil, nil, nil, nil
     S.fs, S.prevFS = {}, {}
     loadConfig()
-    if S.load then S.load = { stage = "badges" } else loadBadges() end   -- a boot load restarts, for this model's units
+    if S.load then closeLoad(); S.load = { stage = "badges" } else loadBadges() end   -- a boot load restarts, for this model's units
     resolveSources()
     S.sourcesAt = now
     diag("model", name .. " " .. sourcesSummary())
@@ -1701,6 +1774,14 @@ function core.wakeup()
   -- Flight detection runs throughout: skipping it left the flight mode
   -- untracked, so a launch held as the load finished was missed. No flight
   -- can be thrown, flown and closed inside those few seconds.
+  if S.trimFlights and not S.load then
+    S.trimFlights = nil
+    trimFlightsFile()
+  end
+  if S.reloadFlights and not S.load then
+    S.reloadFlights = nil
+    S.load = { stage = "flights" }
+  end
   if S.load then bootLoadStep() end
   pollFlight(clock())
 

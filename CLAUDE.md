@@ -147,6 +147,21 @@ the resolved font; paint errors are logged to diag.csv as "painterr". harness/te
 per screen with debug.sethook (limits are harness counts, which include the
 Lua lcd mocks); measure any new screen the same way before it ships.
 
+## Lua RAM (1.1.5, 2026-12-01)
+
+An X20 Pro on 26.2.0 showed "Lua has used too much RAM, it has been killed"
+with Throw Trainer and Wingman 3.0 also installed. main.lua now loads the
+four modules in the first create (or menu/configure), not at the top: Ethos
+runs every main.lua at power-up on every model, so ~250 KB of compiled code
+sat in RAM on models without the widget. Files are streamed (`openLines`:
+2 KB chunks, lines cut out, the reader and its handle kept between load
+wakeups and closed by `closeLoad` on a restart). The Stats accumulators keep
+per-plane sums only; a climb-size change sets `S.reloadFlights` and wakeup
+reloads the log (core.stats runs in paint). The nice list is cut to
+HISTORY_CAP as it grows during a load. flights.csv is trimmed after a load
+that counted more than FLIGHT_CAP + 500 lines (`S.trimFlights`). A `mem` diag
+row gives Lua RAM once per power-up. Shared rule: BEST_PRACTICES.md 4b.
+
 ## create() is capped too: the log loads in wakeup (1.1.4, 2026-11-28)
 
 An X20 Pro on Ethos 26.2.0 logged "Max instructions count reached" and the

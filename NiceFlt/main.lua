@@ -2,19 +2,62 @@
 -- same shape as Throw Trainer: thin glue, every entry point pcall-wrapped so
 -- a failure surfaces as text instead of silently stopping flight detection.
 
-local core   = assert(loadfile("core.lua"))()
-local draw   = assert(loadfile("draw.lua"))(core)
-local config = assert(loadfile("config.lua"))(core, draw)
-local screen = assert(loadfile("screen.lua"))(core, draw, config)
+-- The four modules load on the first create or menu call, not when this
+-- file runs. Ethos runs every installed script's main.lua at power-up, so
+-- loading them here kept ~250 KB of compiled code in Lua RAM on every model,
+-- including the ones with no Nice Flight! screen. On an X20 Pro (26.2.0)
+-- with Throw Trainer, Wingman and Nice Flight! installed, Ethos killed Lua
+-- for "too much RAM" (2026-12-01). Loading costs ~700 VM instructions, well
+-- inside create's budget.
+local core, draw, config, screen
+local loadError, loadTriedAt = nil, nil
+local DIRS = { "", "/scripts/NiceFlt/", "SCRIPTS:/NiceFlt/" }   -- relative first, as before
+
+local function loadModules()
+  if screen then return true end
+  local now = os.time()
+  if loadTriedAt and now >= loadTriedAt and now - loadTriedAt < 5 then return false end
+  loadTriedAt = now
+  local ok, err = pcall(function()
+    local base, chunk, firstErr
+    for _, d in ipairs(DIRS) do
+      local f, e = loadfile(d .. "core.lua")
+      if f then base, chunk = d, f break end
+      firstErr = firstErr or e
+    end
+    if not chunk then error(firstErr or "core.lua not found") end
+    local c = chunk()
+    local d = assert(loadfile(base .. "draw.lua"))(c)
+    local cf = assert(loadfile(base .. "config.lua"))(c, d)
+    local sc = assert(loadfile(base .. "screen.lua"))(c, d, cf)
+    core, draw, config, screen = c, d, cf, sc
+  end)
+  if not ok then loadError = tostring(err) return false end
+  loadError = nil
+  return true
+end
+
+-- What a cell shows when the modules could not be loaded.
+local function paintLoadError(w, h)
+  lcd.color(lcd.RGB(30, 10, 10))
+  lcd.drawFilledRectangle(0, 0, w, h)
+  lcd.color(lcd.RGB(240, 90, 70))
+  lcd.drawText(4, 4, "Nice Flight! failed to load:")
+  lcd.drawText(4, 22, string.sub(loadError or "loading", 1, 60))
+end
+
+local APP_OPTS = { needsFocus = true }
 
 local function widgetCreate()
+  if not loadModules() then return {} end
   local ok, err = pcall(core.init)
   if not ok then core.setStatus("init error: " .. tostring(err)) end
-  return { app = screen.new({ needsFocus = true }) }
+  return { app = screen.new(APP_OPTS) }
 end
 
 local function widgetPaint(widget)
   local w, h = lcd.getWindowSize()
+  if not screen then paintLoadError(w, h) return end
   local ok, err = pcall(function()
     if widget and widget.app then widget.app.paint(w, h) else draw.tooSmall(w, h) end
   end)
@@ -36,6 +79,22 @@ end
 -- wakeup runs on every screen page of this model, which is what lets flights
 -- be detected and logged while another page is showing.
 local function widgetWakeup(widget)
+  if not screen then
+    -- create could not load the modules (a bad copy, a busy card): retry
+    -- every few seconds, and build the app once they are in
+    if loadModules() and widget then
+      local okI, errI = pcall(core.init)
+      if not okI then core.setStatus("init error: " .. tostring(errI)) end
+      local okA, app = pcall(screen.new, APP_OPTS)
+      if okA then widget.app = app end
+    end
+    lcd.invalidate()
+    return
+  end
+  if widget and not widget.app then
+    local okA, app = pcall(screen.new, APP_OPTS)
+    if okA then widget.app = app end
+  end
   local ok, err = pcall(core.wakeup)
   if not ok then core.setStatus("wakeup error: " .. tostring(err)) end
 
@@ -86,6 +145,7 @@ local function widgetEvent(widget, category, value, x, y)
 end
 
 local function widgetConfigure(widget)
+  if not loadModules() then lcd.invalidate() return end
   local ok, err = pcall(function()
     core.init()
     config.build(screen.confirmErase)

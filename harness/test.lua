@@ -448,10 +448,16 @@ do
   check(lab.rech == "Record 1340 ft" and lab.rect == "Record 16:05", "record pills say Record, not New record")
   check(core.stats() == st, "stats cached between calls")
   core.S.cfg.climb = 400
+  -- core.stats runs in paint: a climb change no longer recounts there (it
+  -- walked every flight), it asks wakeup to reload the log
+  check(core.stats().planes[1].thermals == 2 and not core.loading(), "climb change: paint keeps the old counts, no load in paint")
+  for _ = 1, 5 do tick() end
+  check(not core.loading(), "climb change: the log reloads in wakeup")
   check(core.stats().planes[1].thermals == 0 and core.stats().planes[2].thermals == 1, "climb size 400: only the 1340 flight counts as a thermal hit")
+  check(core.S.acc.model == nil and core.S.acc.launch == nil, "stats keep per-plane sums only, no per-flight arrays")
   core.S.cfg.climb = 50
-
-  tick()
+  core.stats()                     -- asks for the reload, as the Stats paint would
+  for _ = 1, 5 do tick() end
   check(sawText("STATS") and sawText("HISTORY"), "idle key row has STATS on FS1")
   app.pressKey(1); paint()
   check(app.V.screen == "stats" and app.V.statsView == "flying", "FS1 opens Stats on the Flying view")
@@ -871,6 +877,121 @@ wdg.app.pressKey(4)
 check(wdg.app.V.inForm, "CFG key opens the settings form")
 wdg.app.event(KEY_RTN_FIRST, nil, nil, EVT_KEY)
 check(not wdg.app.V.inForm, "RTN leaves the settings form")
+
+-- ---------------------------------------------------------------- Lua RAM (2026-12-01)
+
+print("\n-- Lua RAM: streamed reads, bounded load, modules loaded on demand")
+do
+  local realOpen, open, maxRead, reads = io.open, 0, 0, 0
+  io.open = function(p, m)
+    local f = realOpen(p, m)
+    if not f then return nil end
+    open = open + 1
+    local closed = false
+    return {
+      read = function(_, n)
+        assert(type(n) == "number", "non-numeric read " .. tostring(n))
+        if n > maxRead then maxRead = n end
+        reads = reads + 1
+        return f:read(n)
+      end,
+      write = function(_, ...) return f:write(...) end,
+      close = function() if not closed then closed = true; open = open - 1 end return f:close() end,
+    }
+  end
+
+  -- 900 flights, all nice, CRLF, a comment, no newline after the last one
+  local f = realOpen("Files/flights.csv", "w")
+  f:write("# comment\r\n")
+  local ts, N = tBase - 400 * 86400, 900
+  for i = 1, N do
+    ts = ts + 3600
+    f:write(string.format("%d,Bull Nose,ft,%d,%d,300,0,0,0,1,0:0|3:150|300:0,,%s", ts, 150 + i % 40, 400 + i % 50,
+                          (i == N) and "" or "\r\n"))
+  end
+  f:close()
+  f = realOpen("Files/badges.csv", "w"); f:close()
+  core.S.memLogged = nil                           -- as at a power-up
+  core.S.ready = false; core.init()
+  reads = 0
+  for _ = 1, 4 do core.wakeup() end                -- badges, then flights opens and loads a slice
+  check(reads <= 3, "the first load wakeups read only the chunks their lines need, not the ~60 KB log (" .. reads .. " reads)")
+  check(core.loading() and open == 1, "a load in progress holds one file open")
+  core.S.memLogged = nil
+  core.S.ready = false; core.init()
+  local biggest = 0
+  while core.loading() do
+    core.wakeup()
+    local ld = core.S.load
+    if ld and ld.st and #ld.st.nice > biggest then biggest = #ld.st.nice end
+  end
+  check(open == 0 and maxRead == 2048, "no handle left open, every read 2 KB (" .. open .. ", " .. maxRead .. ")")
+  local n = 0
+  for _, b in ipairs(core.S.acc.order) do n = n + b.throws end
+  check(n == N, "a CRLF log cut across 2 KB chunks loads every flight (" .. n .. "/" .. N .. ")")
+  check(biggest < 400, "the nice list stays under 2x the history cap while loading (" .. biggest .. ")")
+  check(#core.history() == 200 and core.history()[1].ts == ts, "history keeps the newest 200, newest first")
+  local memRow = false
+  for _, r in ipairs(rows("diag")) do if r[3] == "mem" and (r[4] or ""):find("flights=900", 1, true) then memRow = true end end
+  check(memRow, "a mem diag row reports Lua RAM once the log is in")
+  -- a model switch half way through a load closes the file it was reading
+  core.S.ready = false; core.init()
+  core.wakeup(); core.wakeup(); core.wakeup()
+  local wasOpen = open
+  SIM.model = "Whip Tail"; core.wakeup()
+  check(wasOpen == 1 and open <= 1, "a model switch mid-load restarts it without leaking the open file (" .. open .. ")")
+  while core.loading() do core.wakeup() end
+  check(open == 0, "and the restarted load closes its file")
+  SIM.model = "Bull Nose"; core.wakeup()
+  while core.loading() do core.wakeup() end
+
+  -- past 5500 flights the file is cut back to the newest 5000 after the load
+  f = realOpen("Files/flights.csv", "w")
+  for i = 1, 5600 do f:write(string.format("%d,Bull Nose,ft,150,300,300,0,0,0,0,,,\n", tBase - 600000 + i * 60)) end
+  f:close()
+  core.S.ready = false; core.init()
+  for _ = 1, 400 do core.wakeup() end
+  local left = 0
+  for _ in pairs(rows("flights")) do left = left + 1 end
+  local m = 0
+  for _, b in ipairs(core.S.acc.order) do m = m + b.throws end
+  check(left == 5000 and m == 5000 and not core.loading(), "5600 flights are cut to the newest 5000, then reloaded (" .. left .. ", " .. m .. ")")
+  f = realOpen("Files/flights.csv", "w"); f:close()
+  core.S.ready = false; core.init()
+  while core.loading() do core.wakeup() end
+
+  -- main.lua registers the widget without loading any module
+  local realLoadfile, loaded = loadfile, {}
+  loadfile = function(p, ...) loaded[#loaded + 1] = p return realLoadfile(p, ...) end
+  local r2
+  system.registerWidget = function(t) r2 = t end
+  collectgarbage(); collectgarbage()
+  local kb0 = collectgarbage("count")
+  realLoadfile("main.lua")().init()
+  collectgarbage(); collectgarbage()
+  local kbReg = collectgarbage("count") - kb0
+  check(r2 and #loaded == 0, "registering loads no module (" .. #loaded .. " loaded)")
+  check(kbReg < 40, string.format("registering costs %.0f KB, not the whole app", kbReg))
+  local w1 = r2.create()
+  check(w1.app and #loaded == 4, "the first create loads the four modules (" .. #loaded .. ")")
+  local w2 = r2.create()
+  check(w2.app and #loaded == 4, "a second widget shares them")
+
+  os.rename("core.lua", "core.lua.bak")
+  local r3
+  system.registerWidget = function(t) r3 = t end
+  realLoadfile("main.lua")().init()
+  local w3 = r3.create()
+  check(w3.app == nil, "create without its modules returns an empty widget")
+  drawn = {}; r3.paint(w3)
+  check(sawText("failed to load"), "and the cell says it failed to load")
+  os.rename("core.lua.bak", "core.lua")
+  tOff = tOff + 6
+  r3.wakeup(w3)
+  check(w3.app ~= nil, "a later wakeup loads them and builds the app")
+  loadfile = realLoadfile
+  io.open = realOpen
+end
 
 print(string.format("\n%d checks, %d failures", checks, failures))
 return failures

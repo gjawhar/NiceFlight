@@ -883,14 +883,19 @@ check(not wdg.app.V.inForm, "RTN leaves the settings form")
 print("\n-- Lua RAM: streamed reads, bounded load, modules loaded on demand")
 do
   local realOpen, open, maxRead, reads = io.open, 0, 0, 0
+  local failPath                       -- reads of this file fail from the second chunk on
+  local openAtAppend                   -- handles already open when flights.csv is appended
   io.open = function(p, m)
     local f = realOpen(p, m)
     if not f then return nil end
+    if m == "a" and p:find("flights.csv", 1, true) then openAtAppend = open end
     open = open + 1
-    local closed = false
+    local closed, nRead = false, 0
     return {
       read = function(_, n)
         assert(type(n) == "number", "non-numeric read " .. tostring(n))
+        nRead = nRead + 1
+        if failPath and p:find(failPath, 1, true) and nRead >= 2 then error("injected read error") end
         if n > maxRead then maxRead = n end
         reads = reads + 1
         return f:read(n)
@@ -945,6 +950,34 @@ do
   SIM.model = "Bull Nose"; core.wakeup()
   while core.loading() do core.wakeup() end
 
+  -- a read that fails part way loads nothing, never half a log or a
+  -- cut-off line as a plane of its own
+  failPath = "flights.csv"
+  core.S.ready = false; core.init()
+  while core.loading() do core.wakeup() end
+  failPath = nil
+  local nErr = 0
+  for _, b in ipairs(core.S.acc.order) do nErr = nErr + b.throws end
+  check(nErr == 0 and open == 0, "a flights.csv read error part way loads no flights (" .. nErr .. ")")
+  local ioRow = false
+  for _, r in ipairs(rows("diag")) do if r[3] == "io_error" then ioRow = true end end
+  check(ioRow, "and says so in diag.csv")
+
+  -- a flight that lands while a load is running is in the result, and the
+  -- file is not left open under the append
+  f = realOpen("Files/flights.csv", "w")
+  for i = 1, 3000 do f:write(string.format("%d,Bull Nose,ft,150,300,300,0,0,0,0,,,\n", tBase - 400000 + i * 60)) end
+  f:close()
+  core.S.ready = false; core.init()
+  openAtAppend = nil
+  fly({ { 0, 0 }, { 4, 170 }, { 40, 30 }, { 46, 3 } })
+  check(openAtAppend == 0, "the load's reader is closed before the flight is appended (" .. tostring(openAtAppend) .. " open)")
+  local midLoad = core.loading()
+  while core.loading() do core.wakeup() end
+  local m3 = 0
+  for _, b in ipairs(core.S.acc.order) do m3 = m3 + b.throws end
+  check(midLoad and m3 == 3001 and open == 0, "a flight landed mid-load is counted after it (" .. tostring(midLoad) .. ", " .. m3 .. ")")
+
   -- past 5500 flights the file is cut back to the newest 5000 after the load
   f = realOpen("Files/flights.csv", "w")
   for i = 1, 5600 do f:write(string.format("%d,Bull Nose,ft,150,300,300,0,0,0,0,,,\n", tBase - 600000 + i * 60)) end
@@ -962,7 +995,11 @@ do
 
   -- main.lua registers the widget without loading any module
   local realLoadfile, loaded = loadfile, {}
-  loadfile = function(p, ...) loaded[#loaded + 1] = p return realLoadfile(p, ...) end
+  loadfile = function(p, ...)
+    local f, e = realLoadfile(p, ...)
+    if f then loaded[#loaded + 1] = p end         -- modules found (absolute folders are tried first)
+    return f, e
+  end
   local r2
   system.registerWidget = function(t) r2 = t end
   collectgarbage(); collectgarbage()
@@ -985,6 +1022,13 @@ do
   check(w3.app == nil, "create without its modules returns an empty widget")
   drawn = {}; r3.paint(w3)
   check(sawText("failed to load"), "and the cell says it failed to load")
+  -- a core.lua that is not this app's (Wingman, Throw Trainer and Nice Flight!
+  -- all ship one) is refused, not run as this widget
+  local ff = io.open("core.lua", "w"); ff:write("return { VERSION = '9' }\n"); ff:close()
+  local w4 = (function() local r4; system.registerWidget = function(t) r4 = t end
+    realLoadfile("main.lua")().init(); local w = r4.create(); drawn = {}; r4.paint(w); return w end)()
+  check(w4.app == nil and sawText("failed to load"), "a sibling app's core.lua is refused")
+  os.remove("core.lua")
   os.rename("core.lua.bak", "core.lua")
   tOff = tOff + 6
   r3.wakeup(w3)

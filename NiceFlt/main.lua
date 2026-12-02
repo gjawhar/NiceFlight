@@ -11,7 +11,10 @@
 -- inside create's budget.
 local core, draw, config, screen
 local loadError, loadTriedAt = nil, nil
-local DIRS = { "", "/scripts/NiceFlt/", "SCRIPTS:/NiceFlt/" }   -- relative first, as before
+-- Absolute folders first: a relative path inside a callback may not resolve
+-- against this script's folder, and NiceFlt, ThrowTrn and Wingman all ship a
+-- core.lua. The core found must also say it is this app (core.APP).
+local DIRS = { "/scripts/NiceFlt/", "SCRIPTS:/NiceFlt/", "" }
 
 local function loadModules()
   if screen then return true end
@@ -19,14 +22,17 @@ local function loadModules()
   if loadTriedAt and now >= loadTriedAt and now - loadTriedAt < 5 then return false end
   loadTriedAt = now
   local ok, err = pcall(function()
-    local base, chunk, firstErr
+    local base, c, firstErr
     for _, d in ipairs(DIRS) do
       local f, e = loadfile(d .. "core.lua")
-      if f then base, chunk = d, f break end
-      firstErr = firstErr or e
+      if f then
+        local okC, mod = pcall(f)
+        if okC and type(mod) == "table" and mod.APP == "niceflt" then base, c = d, mod break end
+        e = okC and ("not this app's core.lua in '" .. d .. "'") or mod
+      end
+      if f then firstErr = e else firstErr = firstErr or e end   -- a file that exists says more
     end
-    if not chunk then error(firstErr or "core.lua not found") end
-    local c = chunk()
+    if not c then error(firstErr or "core.lua not found") end
     local d = assert(loadfile(base .. "draw.lua"))(c)
     local cf = assert(loadfile(base .. "config.lua"))(c, d)
     local sc = assert(loadfile(base .. "screen.lua"))(c, d, cf)

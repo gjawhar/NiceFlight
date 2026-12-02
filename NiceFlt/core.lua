@@ -10,6 +10,7 @@
 
 local core = {}
 core.VERSION = "1.1.5"
+core.APP = "niceflt"          -- main.lua checks it: never run a sibling app's core.lua
 
 local FT_PER_M = 3.28084
 
@@ -165,45 +166,56 @@ end
 
 -- A file's data lines, one per call, streamed: never the whole file in RAM,
 -- only the 2 KB chunk being split. Comment ("#") and empty lines are skipped.
--- Only numeric reads work on Ethos (BEST_PRACTICES 1), so lines are cut from
--- 2 KB chunks here; a short chunk is the end of the file. The handle closes
--- at the end, on a read error, or when the caller calls the second return
--- value (a load abandoned half way). Lua RAM was the limit on an X20 Pro
--- (2026-12-01): the whole-file reads held the text twice, plus every line.
+-- Only numeric reads work on Ethos (BEST_PRACTICES 1), so each 2 KB chunk is
+-- cut into its complete lines in one gmatch pass (a short chunk is the end of
+-- the file) and the unfinished tail waits for the next chunk. The handle
+-- closes at the end, on a read error (the third return value then says so,
+-- and the unfinished tail is dropped, never returned as a line), or when the
+-- caller calls the second return value (a load abandoned half way). Lua RAM
+-- was the limit on an X20 Pro (2026-12-01): the whole-file reads held the
+-- text twice, plus every line.
 local CHUNK = 2048
 local function openLines(base)
   local p = path(base)
   local f = p and io.open(p, "r")
   if not f then return function() return nil end, function() end, function() return false end end
-  local buf, pos, eof, failed = "", 1, false, false
+  local queue, qi, qn = {}, 1, 0
+  local rest, eof, failed = "", false, false
   local function close()
     if f then pcall(function() f:close() end) f = nil end
     eof = true
   end
+  local byte = string.byte
+  local function keep(l)                            -- data line? (CR stripped)
+    if byte(l, -1) == 13 then l = string.sub(l, 1, -2) end
+    if l ~= "" and byte(l, 1) ~= 35 then qn = qn + 1; queue[qn] = l end   -- 35 = "#"
+  end
   local function nextLine()
     while true do
-      local nl = string.find(buf, "\n", pos, true)
-      local line
-      if nl then
-        line = string.sub(buf, pos, nl - 1)
-        pos = nl + 1
+      if qi <= qn then
+        qi = qi + 1
+        return queue[qi - 1]
       elseif eof then
-        if pos > #buf then buf = "" return nil end
-        line = string.sub(buf, pos)
-        pos = #buf + 1
+        if rest == "" then return nil end
+        qi, qn = 1, 0
+        keep(rest)                                  -- the last line, without a newline
+        rest = ""
       else
         local ok, chunk = pcall(function() return f:read(CHUNK) end)
         if not ok then
           core.setStatus("read error (" .. base .. ")")
-          failed, chunk = true, nil
+          failed, chunk, rest = true, nil, ""
         end
         if not chunk or chunk == "" or #chunk < CHUNK then close() end
-        buf = string.sub(buf, pos) .. (chunk or "")
-        pos = 1
-      end
-      if line then
-        if string.byte(line, -1) == 13 then line = string.sub(line, 1, -2) end   -- CRLF
-        if line ~= "" and string.byte(line, 1) ~= 35 then return line end      -- 35 = "#"
+        if chunk and chunk ~= "" then
+          local data, last = rest .. chunk, nil
+          qi, qn = 1, 0
+          for l, e in string.gmatch(data, "([^\r\n]*)\r?\n()") do
+            if l ~= "" and byte(l, 1) ~= 35 then qn = qn + 1; queue[qn] = l end   -- 35 = "#"
+            last = e
+          end
+          rest = last and string.sub(data, last) or data
+        end
       end
     end
   end
@@ -289,6 +301,7 @@ local function diag(code, detail)
     S.diagCount = (S.diagCount or 0) + 1
     if S.diagCount > DIAG_CAP + 50 then
       local rows = readLines("diag")
+      if #rows == 0 then return ok end                -- a failed read: never rewrite it from nothing
       local kept = {}
       for i = math.max(1, #rows - DIAG_CAP + 1), #rows do kept[#kept + 1] = rows[i] end
       if rewrite("diag", kept) then S.diagCount = #kept end
@@ -1014,8 +1027,7 @@ end
 
 -- flights.csv as a streamed line iterator, and its close function.
 local function flightSource()
-  local nextLine, close = openLines("flights")
-  return nextLine, close
+  return openLines("flights")
 end
 
 -- Past FLIGHT_CAP + 500 flights the file is cut back to its newest
@@ -1066,10 +1078,10 @@ local function bootLoadStep()
   if not ld then return end
   if not ld.next then                                -- open a file: this wakeup's slice
     if ld.stage == "badges" then
-      ld.next, ld.close = openLines("badges")
+      ld.next, ld.close, ld.failed = openLines("badges")
       ld.B, ld.sys = newBadgeState(), S.cfg.units
     else
-      ld.next, ld.close = flightSource()
+      ld.next, ld.close, ld.failed = flightSource()
       ld.st = newFlightLoad()
     end
     return
@@ -1077,6 +1089,12 @@ local function bootLoadStep()
   for _ = 1, LOAD_SLICE do
     local line = ld.next()
     if not line then
+      -- a file that failed part way loads as nothing, as the whole-file
+      -- read did, never as half a log
+      if ld.failed and ld.failed() then
+        if ld.stage == "badges" then ld.B = newBadgeState() else ld.st = newFlightLoad() end
+        diag("io_error", "load " .. ld.stage)
+      end
       if ld.stage == "badges" then
         S.B = ld.B
         ld.stage, ld.next = "flights", nil
@@ -1207,6 +1225,10 @@ local function closeFlight(reason, endT)
     end
   end
 
+  -- A load in progress (boot, climb change, trim) starts over: its reader
+  -- must not stay open on a file being appended, and the result it would
+  -- swap in has not seen this flight.
+  if S.load then closeLoad(); S.load = { stage = "badges" } end
   local now = os.time()
   local flight = { ts = now, model = S.model, sys = S.cfg.units, launch = F.launchPeak, max = F.maxAlt,
                    dur = dur, above = F.above, climbs = #gains, best = best, nice = nice,
